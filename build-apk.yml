@@ -1,0 +1,91 @@
+name: Parchear APK (camara tactil)
+
+# Baja el APK de la ultima release del autor, recompila SOLO el Java de android/src
+# (TouchControls, MainActivity, ...) y cambia el classes.dex del APK. No toca libgame.so.
+# Se lanza a mano: pestana Actions -> este workflow -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag de la release del autor (vacio = la ultima)'
+        required: false
+        default: ''
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Bajar el APK del autor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p work/dl
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" -R Jauidev/halo4recomp -p '*.apk' --dir work/dl
+          else
+            gh release download -R Jauidev/halo4recomp -p '*.apk' --dir work/dl
+          fi
+          ls -la work/dl
+          cp "$(ls -S work/dl/*.apk | head -1)" work/original.apk
+          echo "Contenido del APK original:"
+          unzip -l work/original.apk | grep -E "classes.*\.dex|libgame|AndroidManifest" || true
+
+      - name: Compilar el Java y generar classes.dex
+        run: |
+          SDK="$ANDROID_HOME"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+          if [ -f "$SDK/platforms/android-34/android.jar" ]; then
+            JAR="$SDK/platforms/android-34/android.jar"
+          else
+            JAR="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)/android.jar"
+          fi
+          echo "build-tools: $BT"
+          echo "android.jar: $JAR"
+          cd work
+          mkdir -p gen/com/xport classes dex
+          printf 'package com.xport;\n\nfinal class BuildMode {\n    static final boolean RELEASE = true;\n}\n' > gen/com/xport/BuildMode.java
+          find ../android/src -name '*.java' > sources.txt
+          javac -source 8 -target 8 -bootclasspath "$JAR" -nowarn -Xlint:-options \
+            -d classes @sources.txt gen/com/xport/BuildMode.java
+          "$BT/d8" --release --min-api 29 --lib "$JAR" --output dex $(find classes -name '*.class')
+          ls -la dex
+          echo "BT=$BT" >> "$GITHUB_ENV"
+
+      - name: Clave de firma (se guarda en cache para poder actualizar la app)
+        uses: actions/cache@v4
+        with:
+          path: work/ks
+          key: debug-keystore-v1
+
+      - name: Cambiar classes.dex, alinear y firmar
+        run: |
+          cd work
+          if [ ! -f ks/debug.keystore ]; then
+            mkdir -p ks
+            keytool -genkeypair -keystore ks/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp original.apk patched.apk
+          zip -q -d patched.apk 'META-INF/*' 'classes.dex'
+          (cd dex && zip -q ../patched.apk classes.dex)
+          "$BT/zipalign" -f -p 4 patched.apk aligned.apk
+          "$BT/apksigner" sign --ks ks/debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey --out halo4-camara-tactil.apk aligned.apk
+          "$BT/apksigner" verify --print-certs halo4-camara-tactil.apk
+          ls -la halo4-camara-tactil.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo4-camara-tactil
+          path: work/halo4-camara-tactil.apk
